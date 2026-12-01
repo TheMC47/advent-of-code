@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Helper for the AoC 2026 C++ solutions. Run `./aoc help` for usage.
+set -euo pipefail
+
+CALLER_PWD=$PWD
+cd "$(dirname "$(realpath "$0")")"
+
+YEAR=2026
+BUILD_DIR=build
+
+die() {
+  echo "aoc: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+Usage:
+  ./aoc build [day]                    configure if needed, build all days or DayNN
+  ./aoc run <day> [part] [-i <file>]   build and run (default input: inputs/dayNN.in)
+  ./aoc ex  <day> [part]               run on examples/dayNN.in
+  ./aoc new <day>                      create src/dayNN.cpp, fetch the input, reconfigure
+  ./aoc fetch <day> [-f]               download the input (-f overwrites)
+Extra arguments after -- are passed to the binary.
+EOF
+}
+
+pad_day() {
+  printf '%02d\n' "$((10#$1))"
+}
+
+require_day() {
+  [[ -f src/day$1.cpp ]] || die "no src/day$1.cpp (create it with ./aoc new $1)"
+}
+
+# configure [force]: run Cake's configure step if build/ doesn't exist yet,
+# or always when called with "force" (needed after adding a new dayNN.cpp).
+configure() {
+  if [[ ${1:-} == force || ! -d $BUILD_DIR ]]; then
+    cmake -S . -B "$BUILD_DIR"
+  fi
+}
+
+# cmd_build [day]: build every day, or only the DayNN target.
+cmd_build() {
+  configure
+  local args=() day
+  if [[ -n ${1:-} ]]; then
+    day=$(pad_day "$1")
+    require_day "$day"
+    args=(-t "Day$day")
+  fi
+  cmake --build "$BUILD_DIR" -j "${args[@]}"
+}
+
+# cmd_run <day> [part] [-i <file>] [-- args...]
+cmd_run() {
+  [[ $# -ge 1 ]] || die "usage: ./aoc run <day> [part] [-i <file>]"
+  local day part="" input="" passthrough=()
+  day=$(pad_day "$1")
+  require_day "$day"
+  shift
+
+  while (($#)); do
+    case $1 in
+    1)
+      part=1
+      ;;
+    2)
+      part=2
+      ;;
+    -i)
+      if [ "${2:-}" ]; then
+        input=$2
+        shift
+      else
+        die '"-i" requires a non-empty input file'
+      fi
+      ;;
+    --)
+      shift
+      passthrough=("$@")
+      break
+      ;;
+    *)
+      die "Unknown argument $1"
+      ;;
+    esac
+    shift
+  done
+
+  cmd_build "$day"
+
+  local bin_args=()
+  [[ -n $part ]] && bin_args+=("$part")
+  if [[ -n $input ]]; then
+    # Relative paths are relative to where the user called ./aoc from.
+    [[ $input == /* ]] || input=$CALLER_PWD/$input
+    [[ -f $input ]] || die "input not found: $input"
+    bin_args+=(-f "$input")
+  fi
+  "$BUILD_DIR/Day$day" "${bin_args[@]}" "${passthrough[@]}"
+}
+
+cmd_ex() {
+  [[ $# -ge 1 ]] || die "usage: ./aoc ex <day> [part]"
+  local day
+  day=$(pad_day "$1")
+  cmd_run "$day" -i "$PWD/examples/day$day.in" "${@:2}"
+}
+
+# write_template <day>: print the starter dayNN.cpp on stdout.
+# Unquoted EOF so $((10#$1)) expands: C++ would read 08 as a (broken) octal literal.
+write_template() {
+  cat <<EOF
+#include <print>
+#include <string>
+#include <utils/cli.h>
+#include <utils/parsing.h>
+#include <vector>
+
+using Input = std::vector<std::string>;
+
+long solve1(const Input &input) { return 0; }
+
+long solve2(const Input &input) { return 0; }
+
+int main(int argc, char *argv[]) {
+  return CLIWrapper{argc, argv, $((10#$1))}.run(
+      [](CLIArguments &args, std::vector<std::string> lines) {
+        if (args.runPart1()) {
+          std::println("Part1:\n{}", solve1(lines));
+        }
+        if (args.runPart2()) {
+          std::println("Part2:\n{}", solve2(lines));
+        }
+      });
+}
+EOF
+}
+
+# cmd_new <day>: create src/dayNN.cpp and an empty example file, try to fetch
+# the input, then reconfigure so CMake picks up the new DayNN target.
+cmd_new() {
+  [[ $# -ge 1 ]] || die "usage: ./aoc new <day>"
+  local day
+  day=$(pad_day "$1")
+  [[ -e src/day$day.cpp ]] && die "src/day$day.cpp already exists"
+
+  write_template "$day" >"src/day$day.cpp"
+  mkdir -p examples
+  touch "examples/day$day.in"
+  # Subshell: if fetch calls die, that only exits the subshell, not `new`.
+  (cmd_fetch "$day") || echo "aoc: couldn't fetch the input, try ./aoc fetch $day later" >&2
+  configure force
+  echo "created src/day$day.cpp"
+}
+# AoC asks automated tools to say who they are in the User-Agent.
+# Put your contact (email or repo URL) in AOC_CONTACT, e.g. in your shell profile.
+USER_AGENT="aoc helper script${AOC_CONTACT:+ ($AOC_CONTACT)}"
+
+# cmd_fetch <day> [-f]: download the input to inputs/dayNN.in.
+# Called from `new` inside `( ... ) ||`, where set -e is off, so every step
+# checks its own errors.
+cmd_fetch() {
+  [[ $# -ge 1 ]] || die "usage: ./aoc fetch <day> [-f]"
+  local day force="" session out unlock
+  day=$(pad_day "$1") || return 1
+  [[ ${2:-} == -f ]] && force=1
+  out=inputs/day$day.in
+
+  [[ -s $out && -z $force ]] && die "$out already exists (use -f to overwrite)"
+
+  # Puzzles unlock at midnight US Eastern time.
+  unlock=$(date -d "TZ=\"America/New_York\" $YEAR-12-$day 00:00" +%s) || return 1
+  (($(date +%s) >= unlock)) || die "day $((10#$day)) isn't unlocked yet"
+
+  session=${AOC_SESSION:-}
+  [[ -z $session && -f ~/.aoc-session ]] && session=$(<~/.aoc-session)
+  [[ -n $session ]] || die "no session cookie: set AOC_SESSION or write it to ~/.aoc-session"
+
+  mkdir -p inputs
+
+  curl https://adventofcode.com/"$YEAR"/day/"${day/#0/}"/input \
+    -sS \
+    --fail \
+    --cookie session="$session" \
+    -o "$out.tmp" \
+    -A "$USER_AGENT" || {
+    rm -f "$out.tmp"
+    die "download failed (bad or expired session cookie?)"
+  }
+
+  mv "$out.tmp" "$out"
+
+  echo "fetched $out"
+}
+
+main() {
+  local cmd=${1:-help}
+  case $cmd in
+  configure) configure force ;;
+  build | run | ex | new | fetch) "cmd_$cmd" "${@:2}" ;;
+  help | -h | --help) usage ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+  esac
+}
+
+main "$@"

@@ -6,3 +6,9 @@ TAGS
 build
 .cache
 *.in
+
+# Personal junk (profiles, graphs, notes): any directory named scratch/ is ignored, at any depth.
+scratch/
+# Puzzle inputs and examples must not be published (see adventofcode.com/about).
+inputs/
+examples/
